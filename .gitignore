@@ -3,3 +3,5 @@ target/
 *.class
 *.jar
 .DS_Store
+jmeter/report/
+jmeter/result.jtl
