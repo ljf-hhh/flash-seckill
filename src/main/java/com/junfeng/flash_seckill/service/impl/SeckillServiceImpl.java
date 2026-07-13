@@ -1,13 +1,23 @@
 package com.junfeng.flash_seckill.service.impl;
 
+import java.time.LocalDateTime;
+import java.util.Collections;
+import java.util.Date;
+
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.script.DefaultRedisScript;
+import org.springframework.data.redis.core.script.RedisScript;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
 import com.junfeng.flash_seckill.entity.OrderRecord;
 import com.junfeng.flash_seckill.entity.Product;
 import com.junfeng.flash_seckill.mapper.OrderRecordMapper;
 import com.junfeng.flash_seckill.mapper.ProductMapper;
 import com.junfeng.flash_seckill.service.SeckillService;
+
 import lombok.RequiredArgsConstructor;
-import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
 
 @Service
 @RequiredArgsConstructor
@@ -15,6 +25,20 @@ public class SeckillServiceImpl implements SeckillService {
 
     private final ProductMapper productMapper;
     private final OrderRecordMapper orderRecordMapper;
+
+    private static final String STOCK_DEDUCT_LUA = "local stock = tonumber(redis.call('get', KEYS[1])) " +
+            "if stock and stock > 0 then " +
+            "    redis.call('decr', KEYS[1]) " +
+            "    return 1 " +
+            "else " +
+            "    return 0 " +
+            "end";
+
+    private static final RedisScript<Long> DEDUCT_SCRIPT = new DefaultRedisScript<>(STOCK_DEDUCT_LUA, Long.class);
+
+    // ---- 注入依赖（类顶部）----
+    @Autowired
+    private StringRedisTemplate redisTemplate;
 
     /**
      * 朴素版秒杀 —— 故意不加任何并发控制
@@ -47,4 +71,34 @@ public class SeckillServiceImpl implements SeckillService {
 
         return "秒杀成功，订单ID: " + order.getId();
     }
+
+    @Override
+    public String doSeckillV2(Long productId, Long userId) {
+        String stockKey = "seckill:stock:" + productId;
+
+        // 1. Lua 原子扣减：成功返回1，库存不足返回0
+        Long result = redisTemplate.execute(
+                DEDUCT_SCRIPT,
+                Collections.singletonList(stockKey));
+
+        if (result == null || result == 0L) {
+            return "商品已售完";
+        }
+
+        // 2. deduct stock; won't update MySQL stock here, will let the RabbitMQ
+        // consumer handle it asynchronously
+        // product.setStock(product.getStock() - 1);
+        // productMapper.updateById(product);
+
+        // 3. Redis 扣减成功 → 写订单到 MySQL
+        OrderRecord order = new OrderRecord();
+        order.setProductId(productId);
+        order.setUserId(userId);
+        order.setStatus(1);
+        order.setCreatedAt(LocalDateTime.now());
+        orderRecordMapper.insert(order);
+
+        return "秒杀成功，订单ID：" + order.getId();
+    }
+
 }
