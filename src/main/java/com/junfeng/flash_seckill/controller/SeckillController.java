@@ -47,4 +47,10 @@ public class SeckillController {
         return seckillService.doSeckillV2(productId, userId);
     }
 
+    @PostMapping("/v3/do")
+    public String doSeckillV3(@RequestParam Long productId,
+            @RequestParam Long userId) {
+        return seckillService.doSeckillV3(productId, userId);
+    }
+
 }

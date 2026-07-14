@@ -2,8 +2,10 @@ package com.junfeng.flash_seckill.service.impl;
 
 import java.time.LocalDateTime;
 import java.util.Collections;
-import java.util.Date;
+import java.util.concurrent.TimeUnit;
 
+import org.redisson.api.RLock;
+import org.redisson.api.RedissonClient;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
@@ -39,6 +41,9 @@ public class SeckillServiceImpl implements SeckillService {
     // ---- 注入依赖（类顶部）----
     @Autowired
     private StringRedisTemplate redisTemplate;
+
+    @Autowired
+    private RedissonClient redissonClient;
 
     /**
      * 朴素版秒杀 —— 故意不加任何并发控制
@@ -99,6 +104,43 @@ public class SeckillServiceImpl implements SeckillService {
         orderRecordMapper.insert(order);
 
         return "秒杀成功，订单ID：" + order.getId();
+    }
+
+    @Override
+    public String doSeckillV3(Long productId, Long userId) {
+        RLock lock = redissonClient.getLock("seckill:lock:" + productId);
+        try {
+            // 尝试加锁，最多等待3毫秒，自动续期WatchDog
+            if (lock.tryLock(3, -1, TimeUnit.SECONDS)) {
+                String stockKey = "seckill:stock:" + productId;
+
+                String stockStr = redisTemplate.opsForValue().get(stockKey);
+                int stock = Integer.parseInt(stockStr != null ? stockStr : "0");
+                if (stock <= 0) {
+                    return "商品已售完";
+                }
+
+                redisTemplate.opsForValue().decrement(stockKey);
+
+                OrderRecord order = new OrderRecord();
+                order.setProductId(productId);
+                order.setUserId(userId);
+                order.setStatus(1);
+                order.setCreatedAt(LocalDateTime.now());
+                orderRecordMapper.insert(order);
+
+                return "秒杀成功（锁方案），订单ID：" + order.getId();
+            } else {
+                return "抢锁失败，请重试";
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return "秒杀失败";
+        } finally {
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
+        }
     }
 
 }
