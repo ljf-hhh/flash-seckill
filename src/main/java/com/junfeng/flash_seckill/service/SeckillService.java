@@ -8,4 +8,8 @@ public interface SeckillService {
 
     // Redisson version
     String doSeckillV3(Long productId, Long userId);
+
+    String doSeckillV4(Long productId, Long userId, String idempotencyToken);
+
+    String generateIdempotencyToken();
 }

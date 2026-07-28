@@ -6,6 +6,7 @@ import java.util.concurrent.TimeUnit;
 
 import org.redisson.api.RLock;
 import org.redisson.api.RedissonClient;
+import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
@@ -13,10 +14,15 @@ import org.springframework.data.redis.core.script.RedisScript;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
+import com.junfeng.flash_seckill.config.MqConfig;
 import com.junfeng.flash_seckill.entity.OrderRecord;
 import com.junfeng.flash_seckill.entity.Product;
 import com.junfeng.flash_seckill.mapper.OrderRecordMapper;
 import com.junfeng.flash_seckill.mapper.ProductMapper;
+import com.junfeng.flash_seckill.mq.SeckillMessage;
+import com.junfeng.flash_seckill.service.IdempotencyService;
+import com.junfeng.flash_seckill.service.RateLimiterService;
 import com.junfeng.flash_seckill.service.SeckillService;
 
 import lombok.RequiredArgsConstructor;
@@ -143,4 +149,46 @@ public class SeckillServiceImpl implements SeckillService {
         }
     }
 
+    @Autowired
+    private RabbitTemplate rabbitTemplate;
+
+    @Autowired
+    private RateLimiterService rateLimiterService;
+
+    @Autowired
+    private IdempotencyService idempotencyService;
+
+    @Override
+    public String doSeckillV4(Long productId, Long userId, String idempotencyToken) {
+
+        // 幂等校验：token 只能用一次
+        if (!idempotencyService.consumeToken(idempotencyToken)) {
+            return "Invalid or duplicate request token";
+        }
+
+        // 滑动窗口限流：每用户每秒最多 1 次
+        if (!rateLimiterService.isAllowed(userId)) {
+            return "Too many requests, slow down";
+        }
+
+        // Redis Lua 原子扣库存（与 v2 完全相同）
+        String stockKey = "seckill:stock:" + productId;
+        Long deductResult = (Long) redisTemplate.execute(
+                DEDUCT_SCRIPT,
+                Collections.singletonList(stockKey));
+        if (deductResult == null || deductResult == 0L) {
+            return "Stock sold out";
+        }
+
+        // 发 MQ，异步创建订单（不阻塞当前线程）
+        SeckillMessage message = new SeckillMessage(productId, userId);
+        rabbitTemplate.convertAndSend(MqConfig.EXCHANGE, MqConfig.ROUTING_KEY, message);
+
+        return "Seckill accepted, order is being processed";
+    }
+
+    @Override
+    public String generateIdempotencyToken() {
+        return idempotencyService.generateToken();
+    }
 }
